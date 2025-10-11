@@ -7,6 +7,11 @@
 (define-constant ERR_TOTAL_EXCEEDS_100 (err u7))
 (define-constant ERR_NO_COLLABORATORS (err u8))
 
+(define-constant ERR_VESTING_NOT_FOUND (err u9))
+(define-constant ERR_VESTING_EXISTS (err u10))
+(define-constant ERR_INVALID_CLIFF (err u11))
+(define-constant ERR_FUNDS_LOCKED (err u12))
+
 (define-data-var contract-owner principal tx-sender)
 (define-data-var project-name (string-utf8 100) u"")
 (define-data-var total-royalties-collected uint u0)
@@ -200,4 +205,83 @@
 
 (define-private (get-recipient-percentage (recipient {recipient: principal, percentage: uint}))
     (get percentage recipient)
+)
+
+
+(define-map vesting-schedules 
+    principal 
+    {
+        total-amount: uint,
+        start-height: uint,
+        cliff-height: uint,
+        end-height: uint,
+        withdrawn: uint
+    }
+)
+
+(define-read-only (get-vesting-schedule (collaborator principal))
+    (map-get? vesting-schedules collaborator)
+)
+
+(define-read-only (calculate-vested-amount (collaborator principal))
+    (match (map-get? vesting-schedules collaborator)
+        schedule
+            (let (
+                (current-height stacks-block-height)
+                (total (get total-amount schedule))
+                (start (get start-height schedule))
+                (cliff (get cliff-height schedule))
+                (end (get end-height schedule))
+                (withdrawn (get withdrawn schedule))
+            )
+            (if (< current-height cliff)
+                u0
+                (if (>= current-height end)
+                    (- total withdrawn)
+                    (let ((elapsed (- current-height start))
+                          (duration (- end start))
+                          (vested (/ (* total elapsed) duration)))
+                        (- vested withdrawn)
+                    )
+                )
+            ))
+        u0
+    )
+)
+
+(define-public (create-vesting-schedule 
+    (collaborator principal) 
+    (amount uint) 
+    (cliff-blocks uint) 
+    (vesting-blocks uint))
+    (begin
+        (asserts! (is-owner) ERR_UNAUTHORIZED)
+        (asserts! (> amount u0) ERR_ZERO_AMOUNT)
+        (asserts! (< cliff-blocks vesting-blocks) ERR_INVALID_CLIFF)
+        (asserts! (is-none (map-get? vesting-schedules collaborator)) ERR_VESTING_EXISTS)
+        (let ((start-height stacks-block-height)
+              (cliff-height (+ stacks-block-height cliff-blocks))
+              (end-height (+ stacks-block-height vesting-blocks)))
+            (map-set vesting-schedules collaborator {
+                total-amount: amount,
+                start-height: start-height,
+                cliff-height: cliff-height,
+                end-height: end-height,
+                withdrawn: u0
+            })
+            (ok true)
+        )
+    )
+)
+
+(define-public (withdraw-vested-earnings)
+    (let ((vested-amount (calculate-vested-amount tx-sender)))
+        (asserts! (> vested-amount u0) ERR_FUNDS_LOCKED)
+        (let ((schedule (unwrap! (map-get? vesting-schedules tx-sender) ERR_VESTING_NOT_FOUND)))
+            (try! (as-contract (stx-transfer? vested-amount tx-sender tx-sender)))
+            (map-set vesting-schedules tx-sender 
+                (merge schedule {withdrawn: (+ (get withdrawn schedule) vested-amount)}))
+            (ok vested-amount)
+        )
+    )
 )
