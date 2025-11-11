@@ -12,6 +12,11 @@
 (define-constant ERR_INVALID_CLIFF (err u11))
 (define-constant ERR_FUNDS_LOCKED (err u12))
 
+(define-constant ERR_MILESTONE_NOT_FOUND (err u14))
+(define-constant ERR_MILESTONE_EXISTS (err u15))
+(define-constant ERR_MILESTONE_COMPLETED (err u16))
+(define-constant ERR_INSUFFICIENT_VOTES (err u17))
+
 (define-data-var contract-owner principal tx-sender)
 (define-data-var project-name (string-utf8 100) u"")
 (define-data-var total-royalties-collected uint u0)
@@ -284,4 +289,70 @@
             (ok vested-amount)
         )
     )
+)
+
+(define-map milestones
+    uint
+    {
+        description: (string-utf8 256),
+        amount: uint,
+        completed: bool,
+        votes: uint,
+        required-votes: uint,
+        creator: principal
+    }
+)
+
+(define-map milestone-voters {milestone-id: uint, voter: principal} bool)
+(define-data-var next-milestone-id uint u1)
+
+(define-public (create-milestone 
+    (description (string-utf8 256))
+    (amount uint)
+    (required-votes uint))
+    (let ((milestone-id (var-get next-milestone-id)))
+        (asserts! (is-owner) ERR_UNAUTHORIZED)
+        (asserts! (> amount u0) ERR_ZERO_AMOUNT)
+        (try! (stx-transfer? amount tx-sender (as-contract tx-sender)))
+        (map-set milestones milestone-id {
+            description: description,
+            amount: amount,
+            completed: false,
+            votes: u0,
+            required-votes: required-votes,
+            creator: tx-sender
+        })
+        (var-set next-milestone-id (+ milestone-id u1))
+        (ok milestone-id)
+    )
+)
+
+(define-public (vote-milestone (milestone-id uint))
+    (let ((milestone-data (unwrap! (map-get? milestones milestone-id) ERR_MILESTONE_NOT_FOUND))
+          (has-voted (default-to false (map-get? milestone-voters {milestone-id: milestone-id, voter: tx-sender}))))
+        (asserts! (not (get completed milestone-data)) ERR_MILESTONE_COMPLETED)
+        (asserts! (not has-voted) ERR_UNAUTHORIZED)
+        (asserts! (is-some (map-get? collaborators tx-sender)) ERR_UNAUTHORIZED)
+        (map-set milestone-voters {milestone-id: milestone-id, voter: tx-sender} true)
+        (map-set milestones milestone-id (merge milestone-data {votes: (+ (get votes milestone-data) u1)}))
+        (ok true)
+    )
+)
+
+(define-public (complete-milestone (milestone-id uint))
+    (let ((milestone-data (unwrap! (map-get? milestones milestone-id) ERR_MILESTONE_NOT_FOUND)))
+        (asserts! (not (get completed milestone-data)) ERR_MILESTONE_COMPLETED)
+        (asserts! (>= (get votes milestone-data) (get required-votes milestone-data)) ERR_INSUFFICIENT_VOTES)
+        (map-set milestones milestone-id (merge milestone-data {completed: true}))
+        (try! (as-contract (stx-transfer? (get amount milestone-data) tx-sender (get creator milestone-data))))
+        (ok (get amount milestone-data))
+    )
+)
+
+(define-read-only (get-milestone (milestone-id uint))
+    (map-get? milestones milestone-id)
+)
+
+(define-read-only (has-voted-milestone (milestone-id uint) (voter principal))
+    (default-to false (map-get? milestone-voters {milestone-id: milestone-id, voter: voter}))
 )
